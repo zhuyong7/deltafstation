@@ -128,6 +128,11 @@ def create_app() -> Flask:
         """运行策略页。"""
         return render_template('gostrategy.html')
 
+    @app.route('/grid/results/<result_id>')
+    def grid_result(result_id):
+        """网格回测分时明细页。"""
+        return render_template('grid_result.html', result_id=result_id)
+
     # SSE 日志流
     @app.route('/api/logs/stream')
     def stream_logs():

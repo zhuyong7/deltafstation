@@ -67,13 +67,21 @@ def run_backtest():
             slippage=payload.get("slippage", 0.0005)
         )
         
+        # 收集网格参数（仅 GridStrategy 用到，其他策略忽略）
+        strategy_params = {}
+        for key in ("grid_size", "lot_size", "n_grids", "grid_depth_pct", "p0"):
+            if payload.get(key) is not None:
+                strategy_params[key] = payload.get(key)
+
         # 运行回测（Core 层处理数据加载和预处理）
         symbol = engine.run_backtest_from_file(
             strategy_id=payload["strategy_id"],
             data_file=payload["data_file"],
             start_date=payload.get("start_date"),
             end_date=payload.get("end_date"),
-            symbol=payload.get("symbol")
+            symbol=payload.get("symbol"),
+            strategy_params=strategy_params,
+            interval=payload.get("interval", "1d")
         )
 
         # 获取回测结果
@@ -83,6 +91,12 @@ def run_backtest():
             "values_metrics": _convert_to_json_serializable(engine.get_values_metrics()),
             "metrics": _convert_to_json_serializable(engine.get_metrics()),
         }
+
+        # 网格策略：附加网格专属结果与标记
+        if engine.grid_metrics:
+            result["is_grid"] = True
+            result["grid_metrics"] = _convert_to_json_serializable(engine.grid_metrics)
+            result["grid_params"] = _convert_to_json_serializable(engine.grid_params)
 
         # 保存结果
         os.makedirs(_DATA_RESULTS_FOLDER, exist_ok=True)
@@ -97,6 +111,7 @@ def run_backtest():
             "symbol": symbol,
             "data_file": payload["data_file"],
             "data_source": payload.get("data_source"),
+            "interval": payload.get("interval", "1d"),
             "start_date": payload.get("start_date"),
             "end_date": payload.get("end_date"),
             "initial_capital": payload.get("initial_capital", 100000),

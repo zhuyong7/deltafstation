@@ -19,6 +19,7 @@ import pandas as pd
 from datetime import datetime
 from backend.core.data_manager import DataManager
 from backend.core.live_data_manager import live_data_manager
+from backend.core.utils.strategy_loader import load_strategy_class
 
 data_bp = Blueprint('data', __name__)
 
@@ -165,7 +166,9 @@ def handle_file(filename):
                 df['Date'] = pd.to_datetime(df['Date'])
                 start_date = df['Date'].min().strftime('%Y-%m-%d')
                 end_date = df['Date'].max().strftime('%Y-%m-%d')
-                df['Date'] = df['Date'].dt.strftime('%Y-%m-%d')
+                # 分钟级数据保留时间：按数据实际粒度决定格式（日线纯日期，分钟带时分秒）
+                has_time = (df['Date'].dt.hour.sum() + df['Date'].dt.minute.sum()) > 0
+                df['Date'] = df['Date'].dt.strftime('%Y-%m-%d %H:%M:%S' if has_time else '%Y-%m-%d')
 
             # 根据参数决定是否返回完整数据
             if full:
@@ -296,35 +299,308 @@ def handle_symbol_files(symbol):
         dm = get_data_manager()
         
         if request.method == 'GET':
-            info = dm.get_file_info(symbol)
+            interval = request.args.get('interval', '1d')
+            info = dm.get_file_info(symbol, interval=interval)
             if info:
                 return jsonify(info)
             return jsonify({'error': f'No data file found for symbol {symbol}'}), 404
-        
+
         elif request.method == 'POST':
             data = request.get_json() or {}
             start_date = data.get('start_date')
             end_date = data.get('end_date')
             data_source = data.get('data_source')
             force_refresh = bool(data.get('force_refresh', False))
-            
+            interval = data.get('interval', '1d')
+
             filename, df, status, source = dm.fetch_data(
                 symbol=symbol,
                 start_date=start_date,
                 end_date=end_date,
                 update_existing=True,
                 data_source=data_source,
-                force_refresh=force_refresh
+                force_refresh=force_refresh,
+                interval=interval
             )
-            
+
             return jsonify({
                 'id': filename,
                 'filename': filename,
                 'rows': len(df),
                 'symbol': symbol,
+                'interval': interval,
                 'status': status,
                 'source': source
             }), 201
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@data_bp.route('/grid/recommend', methods=['POST'])
+def recommend_grid():
+    """
+    根据最近实际价格波动推荐网格参数（无固定底线）。
+    POST /api/data/grid/recommend
+    body: {symbol, capital, data_source, start_date?, end_date?, interval?, coverage?}
+    returns: {p0, grid_size, lot_size, n_grids, lower_limit, range_pct, atr}
+    """
+    try:
+        data = request.get_json() or {}
+        symbol = data.get('symbol')
+        capital = float(data.get('capital') or 100000)
+        data_source = data.get('data_source') or 'baostock'
+        interval = data.get('interval') or '1d'
+        coverage = float(data.get('coverage') or 1.5)
+        if not symbol:
+            return jsonify({'error': 'symbol is required'}), 400
+
+        # 动态加载 GridStrategy 模块里的 recommend_params（策略按文件动态加载）
+        import importlib.util
+        import os
+        strat_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            'data', 'strategies', 'grid_strategy.py')
+        spec = importlib.util.spec_from_file_location('grid_strategy_mod', strat_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        recommend_params = mod.recommend_params
+
+        # 拉取数据
+        dm = get_data_manager()
+        _, df, _, _ = dm.fetch_data(
+            symbol=symbol,
+            start_date=data.get('start_date'),
+            end_date=data.get('end_date'),
+            update_existing=True,
+            data_source=data_source,
+            force_refresh=False,
+            interval=interval
+        )
+
+        # DataFrame 需要 High/Low/Close 列
+        if not all(c in df.columns for c in ('High', 'Low', 'Close')):
+            return jsonify({'error': '数据缺少 High/Low/Close 列，无法推算'}), 400
+
+        rec = recommend_params(
+            df, capital, coverage=coverage,
+            start_date=data.get('start_date'),
+            end_date=data.get('end_date')
+        )
+        return jsonify({'symbol': symbol, 'capital': capital, 'params': rec})
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@data_bp.route('/grid/optimal', methods=['POST'])
+def optimal_grid():
+    """
+    收益率优先网格参数搜索：扫 p0(末价±10%) 与 g(ATR倍数)，
+    取回测最终资金（收益率）最高的组合。
+    POST /api/data/grid/optimal
+    body: {symbol | symbols, capital, data_source, start_date?, end_date?, interval?,
+           fee_rate?, slippage_pct?, p0_lo_mult?, p0_hi_mult?, min_trades?, max_lot?}
+    - symbols: 标的数组，最多 2 个，对每个标的分别计算最优参数
+    - symbol: 单标的（向后兼容）
+    returns: {capital, results: [{symbol, params: {...}}, ...]}
+             单标的时 results 只有一项，且顶层同时保留 symbol/params 便于兼容
+    """
+    try:
+        data = request.get_json() or {}
+        symbols = data.get('symbols')
+        if not symbols:
+            s0 = data.get('symbol')
+            symbols = [s0] if s0 else []
+        symbols = [s for s in symbols if s][:2]
+        if not symbols:
+            return jsonify({'error': 'symbol or symbols is required'}), 400
+
+        capital = float(data.get('capital') or 100000)
+        data_source = data.get('data_source') or 'baostock'
+        interval = data.get('interval') or '1d'
+
+        # 动态加载 GridStrategy 模块里的 sweep_optimal（策略按文件动态加载）
+        import importlib.util
+        import os
+        strat_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            'data', 'strategies', 'grid_strategy.py')
+        spec = importlib.util.spec_from_file_location('grid_strategy_mod_opt', strat_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sweep_optimal = mod.sweep_optimal
+        sweep_optimal_2 = mod.sweep_optimal_2
+
+        dm = get_data_manager()
+        fee_rate = float(data.get('fee_rate') or 0.0004)
+        slippage_pct = float(data.get('slippage_pct') or 0.0003)
+        p0_lo_mult = float(data.get('p0_lo_mult') or 0.9)
+        p0_hi_mult = float(data.get('p0_hi_mult') or 1.1)
+        min_trades = int(data.get('min_trades') or 2)
+        max_lot = int(data.get('max_lot') or 200000)
+        start_date = data.get('start_date')
+        end_date = data.get('end_date')
+
+        def fetch_ok(sym):
+            _, df, _, _ = dm.fetch_data(
+                symbol=sym,
+                start_date=start_date,
+                end_date=end_date,
+                update_existing=True,
+                data_source=data_source,
+                force_refresh=False,
+                interval=interval
+            )
+            if not all(c in df.columns for c in ('High', 'Low', 'Close')):
+                raise ValueError('数据缺少 High/Low/Close 列，无法推算')
+            return df
+
+        # 双标的：联合优化（共享资金池，取总收益最高的联合配置）
+        if len(symbols) == 2:
+            try:
+                dfA = fetch_ok(symbols[0])
+                dfB = fetch_ok(symbols[1])
+                opt = sweep_optimal_2(
+                    dfA, dfB, capital,
+                    fee_rate=fee_rate, slippage_pct=slippage_pct,
+                    p0_lo_mult=p0_lo_mult, p0_hi_mult=p0_hi_mult,
+                    min_trades=min_trades, max_lot=max_lot,
+                    start_date=start_date, end_date=end_date
+                )
+                payload = {'capital': capital, 'mode': 'joint',
+                           'symbols': symbols, 'combined': opt}
+                # 同时给出两标的各自的参数块，便于前端直接填表单
+                payload['results'] = [
+                    {"symbol": symbols[0], "params": {
+                        "p0": opt.get("p0_A"), "grid_size": opt.get("grid_size_A"),
+                        "lot_size": opt.get("lot_size_A"), "n_grids": opt.get("n_grids"),
+                        "return_pct": opt.get("return_pct"),
+                        "final_equity": opt.get("final_equity"),
+                        "n_buys": opt.get("n_buys"), "n_sells": opt.get("n_sells")}},
+                    {"symbol": symbols[1], "params": {
+                        "p0": opt.get("p0_B"), "grid_size": opt.get("grid_size_B"),
+                        "lot_size": opt.get("lot_size_B"), "n_grids": opt.get("n_grids"),
+                        "return_pct": opt.get("return_pct"),
+                        "final_equity": opt.get("final_equity"),
+                        "n_buys": opt.get("n_buys"), "n_sells": opt.get("n_sells")}},
+                ]
+                return jsonify(payload)
+            except Exception as ex:
+                return jsonify({'error': '双标的联合优化失败：' + str(ex)}), 400
+
+        # 单标的：各自独立最优（向后兼容）
+        results = []
+        errors = []
+        for symbol in symbols:
+            try:
+                df = fetch_ok(symbol)
+                opt = sweep_optimal(
+                    df, capital,
+                    fee_rate=fee_rate, slippage_pct=slippage_pct,
+                    p0_lo_mult=p0_lo_mult, p0_hi_mult=p0_hi_mult,
+                    min_trades=min_trades, max_lot=max_lot,
+                    start_date=start_date, end_date=end_date
+                )
+                results.append({'symbol': symbol, 'params': opt})
+            except Exception as ex:
+                errors.append({'symbol': symbol, 'error': str(ex)})
+
+        if not results:
+            return jsonify({'error': '所有标的推算失败', 'errors': errors}), 400
+
+        payload = {'capital': capital, 'mode': 'single', 'results': results}
+        if errors:
+            payload['errors'] = errors
+        # 单标的向后兼容：顶层直接展开 symbol 与 params
+        if len(results) == 1:
+            payload['symbol'] = results[0]['symbol']
+            payload['params'] = results[0]['params']
+        return jsonify(payload)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@data_bp.route('/grid/rank', methods=['POST'])
+def rank_grid_etfs():
+    """
+    T+0 ETF 收益排行：遍历内置候选 ETF，对每个标的按智能推荐算法
+    （sweep_optimal，收益率优先）算最优收益，按收益率从高到低排序返回。
+    POST /api/data/grid/rank
+    body: {capital, data_source?, start_date?, end_date?, interval?,
+           fee_rate?, slippage_pct?, top?}
+    returns: {capital, interval, ranked: [{symbol, name, p0, grid_size, lot_size,
+             n_grids, return_pct, final_equity, n_buys, n_sells}], skipped: [symbol]}
+    """
+    try:
+        data = request.get_json() or {}
+        capital = float(data.get('capital') or 100000)
+        data_source = data.get('data_source') or 'baostock'
+        interval = data.get('interval') or '5m'
+        top = int(data.get('top') or 10)
+
+        # 动态加载 grid_strategy 模块（含候选清单与 sweep_optimal）
+        import importlib.util
+        import os
+        strat_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            'data', 'strategies', 'grid_strategy.py')
+        spec = importlib.util.spec_from_file_location('grid_strategy_mod_rank', strat_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        candidates = getattr(mod, 'T0_ETF_CANDIDATES', [])
+        sweep_optimal = mod.sweep_optimal
+
+        dm = get_data_manager()
+        fee_rate = float(data.get('fee_rate') or 0.0004)
+        slippage_pct = float(data.get('slippage_pct') or 0.0003)
+
+        ranked = []
+        skipped = []
+        for symbol, name in candidates:
+            try:
+                _, df, _, _ = dm.fetch_data(
+                    symbol=symbol,
+                    start_date=data.get('start_date'),
+                    end_date=data.get('end_date'),
+                    update_existing=True,
+                    data_source=data_source,
+                    force_refresh=False,
+                    interval=interval
+                )
+                if not all(c in df.columns for c in ('High', 'Low', 'Close')):
+                    skipped.append(symbol)
+                    continue
+                opt = sweep_optimal(
+                    df, capital,
+                    fee_rate=fee_rate, slippage_pct=slippage_pct,
+                    start_date=data.get('start_date'), end_date=data.get('end_date')
+                )
+                ranked.append({
+                    "symbol": symbol,
+                    "name": name,
+                    "p0": opt.get("p0"),
+                    "grid_size": opt.get("grid_size"),
+                    "lot_size": opt.get("lot_size"),
+                    "n_grids": opt.get("n_grids"),
+                    "return_pct": opt.get("return_pct"),
+                    "final_equity": opt.get("final_equity"),
+                    "n_buys": opt.get("n_buys"),
+                    "n_sells": opt.get("n_sells"),
+                })
+            except Exception:
+                # 单个 ETF 拉数/推算失败，跳过不影响整体排名
+                skipped.append(symbol)
+
+        ranked.sort(key=lambda x: x.get("return_pct") or -1e9, reverse=True)
+        return jsonify({
+            'capital': capital,
+            'interval': interval,
+            'ranked': ranked[:top],
+            'skipped': skipped,
+            'total': len(ranked),
+        })
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500

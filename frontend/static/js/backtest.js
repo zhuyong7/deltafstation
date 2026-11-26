@@ -1,6 +1,8 @@
 // DeltaFStation 策略分析页面JavaScript
 // DOM 辅助函数 $ 已在 common.js 中定义
 let currentStrategy = null;
+// 最近一次网格回测的 result_id（用于跳转分时明细页）
+let currentGridResultId = null;
 // 标的目录与自动补全状态
 let symbolCatalogLoaded = false;
 let symbolCatalogWarned = false;
@@ -189,7 +191,10 @@ document.addEventListener('DOMContentLoaded', async function() {
 
     // 首先加载策略列表（最关键的交互）
     await loadStrategies();
+    // 策略列表就绪后，恢复上次的回测参数（从分时明细页返回时生效）
+    restoreBacktestState();
     bindSymbolAutocomplete();
+    bindSymbol2Autocomplete();
     bindBacktestDataSourceSwitch();
     await loadSymbolCatalog();
 
@@ -398,6 +403,100 @@ function bindSymbolAutocomplete() {
     });
 }
 
+// ---- 标的2 自动补全（与标的1 同源目录，独立面板与高亮，互不干扰）----
+let symbol2SuggestionIndex = -1;
+
+function hideSymbol2Suggestions() {
+    const panel = $('backtestSymbol2Suggestions');
+    if (!panel) return;
+    panel.classList.add('d-none');
+    symbol2SuggestionIndex = -1;
+}
+
+function renderSymbol2Suggestions(rawKeyword = '') {
+    const panel = $('backtestSymbol2Suggestions');
+    if (!panel) return;
+    const keyword = String(rawKeyword || '').trim().toUpperCase();
+    const source = symbolCatalogItems || [];
+    if (source.length === 0) {
+        hideSymbol2Suggestions();
+        return;
+    }
+    const filtered = keyword
+        ? source.filter(item => item.code.toUpperCase().includes(keyword) || item.name.toUpperCase().includes(keyword))
+        : source;
+    const displayItems = filtered.slice(0, 50);
+    if (displayItems.length === 0) {
+        hideSymbol2Suggestions();
+        return;
+    }
+    panel.innerHTML = displayItems.map((item, idx) => `
+        <div class="symbol-suggestion-item ${idx === symbol2SuggestionIndex ? 'active' : ''}" data-code="${escapeHtml(item.code)}" data-name="${escapeHtml(item.name)}">
+            <span class="symbol-suggestion-code">${escapeHtml(item.code)}</span>
+            <span class="symbol-suggestion-name">${escapeHtml(item.name || '--')}</span>
+        </div>
+    `).join('');
+    panel.classList.remove('d-none');
+}
+
+function applySymbol2Selection(code, name = '') {
+    const input = $('backtestSymbol2');
+    if (!input) return;
+    input.value = name ? `${code} - ${name}` : code;
+    hideSymbol2Suggestions();
+}
+
+function bindSymbol2Autocomplete() {
+    const input = $('backtestSymbol2');
+    const panel = $('backtestSymbol2Suggestions');
+    if (!input || !panel) return;
+
+    input.addEventListener('focus', () => renderSymbol2Suggestions(input.value));
+
+    input.addEventListener('input', () => {
+        symbol2SuggestionIndex = -1;
+        renderSymbol2Suggestions(input.value);
+    });
+
+    input.addEventListener('keydown', (event) => {
+        const visibleItems = panel.querySelectorAll('.symbol-suggestion-item');
+        if (panel.classList.contains('d-none') || visibleItems.length === 0) return;
+
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            symbol2SuggestionIndex = (symbol2SuggestionIndex + 1) % visibleItems.length;
+            panel.querySelectorAll('.symbol-suggestion-item').forEach((it, idx) =>
+                it.classList.toggle('active', idx === symbol2SuggestionIndex));
+        } else if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            symbol2SuggestionIndex = symbol2SuggestionIndex <= 0 ? visibleItems.length - 1 : symbol2SuggestionIndex - 1;
+            panel.querySelectorAll('.symbol-suggestion-item').forEach((it, idx) =>
+                it.classList.toggle('active', idx === symbol2SuggestionIndex));
+        } else if (event.key === 'Enter') {
+            if (symbol2SuggestionIndex >= 0 && symbol2SuggestionIndex < visibleItems.length) {
+                event.preventDefault();
+                const target = visibleItems[symbol2SuggestionIndex];
+                applySymbol2Selection(target.dataset.code || '', target.dataset.name || '');
+            }
+        } else if (event.key === 'Escape') {
+            hideSymbol2Suggestions();
+        }
+    });
+
+    panel.addEventListener('mousedown', (event) => {
+        const target = event.target.closest('.symbol-suggestion-item');
+        if (!target) return;
+        event.preventDefault();
+        applySymbol2Selection(target.dataset.code || '', target.dataset.name || '');
+    });
+
+    document.addEventListener('click', (event) => {
+        if (!input.contains(event.target) && !panel.contains(event.target)) {
+            hideSymbol2Suggestions();
+        }
+    });
+}
+
 async function loadSymbolCatalog(refresh = false) {
     const source = getBacktestDataSource();
     const refreshParam = refresh ? '&refresh=true' : '';
@@ -429,12 +528,15 @@ function bindBacktestDataSourceSwitch() {
 
     sourceSelect.addEventListener('change', async () => {
         const source = getBacktestDataSource();
+        const symbol2Input = $('backtestSymbol2');
         if (!symbolInput.value.trim()) {
             if (source === 'baostock') symbolInput.value = 'sz.000001';
             else if (source === 'miniqmt') symbolInput.value = '000001.SZ';
         }
         await loadSymbolCatalog();
         renderSymbolSuggestions(symbolInput.value);
+        // 同步刷新标的2的候选面板
+        if (symbol2Input) renderSymbol2Suggestions(symbol2Input.value);
     });
 }
 
@@ -483,6 +585,10 @@ async function selectStrategy(strategyId) {
         currentStrategy = data.strategy;
         const card = $('backtestConfigCard');
         if (card) card.style.display = 'block';
+        // 选到网格策略时显示网格参数面板与标的2输入框
+        const isGrid = currentStrategy && currentStrategy.id === 'GridStrategy';
+        $('gridParamsPanel')?.classList.toggle('d-none', !isGrid);
+        $('symbol2Row')?.classList.toggle('d-none', !isGrid);
     } else {
         showAlert(data.error || '加载策略失败', 'danger');
     }
@@ -637,21 +743,357 @@ function getBacktestParams() {
         strategyId: currentStrategy?.id,
         symbol: normalizedSymbol,
         dataSource: getBacktestDataSource(),
+        interval: $('backtestInterval')?.value || '1d',
         startDate: $('backtestStartDate')?.value || '',
         endDate: $('backtestEndDate')?.value || '',
         initialCapital: parseFloat($('backtestInitialCapital')?.value || 100000),
         commission: parseFloat($('backtestCommission')?.value || 0.001),
-        slippage: 0.0005
+        slippage: 0.0005,
+        ...getGridParams()
     };
 }
 
-async function syncMarketData(symbol, startDate, endDate, dataSource = 'yfinance', silent = false) {
+// 收集网格参数（仅 GridStrategy 用到），留空的不传，后端按 ATR 自动推算
+function getGridParams() {
+    const p = {};
+    const g = $('gridSizeInput')?.value;
+    const l = $('lotSizeInput')?.value;
+    const n = $('nGridsInput')?.value;
+    const d = $('gridDepthInput')?.value;
+    const p0 = $('gridP0Input')?.value;
+    if (g) p.grid_size = parseFloat(g);
+    if (l) p.lot_size = parseInt(l);
+    if (n) p.n_grids = parseInt(n);
+    if (d) p.grid_depth_pct = parseFloat(d);
+    if (p0) p.p0 = parseFloat(p0);
+    return p;
+}
+
+// 智能推荐：按最近价格波动推算 g/lot/n 并回填表单
+async function recommendGridParams() {
+    const symbolInput = $('backtestSymbol')?.value || '';
+    const symbol = extractSymbolCode(symbolInput);
+    const capital = parseFloat($('backtestInitialCapital')?.value || 100000);
+    if (!symbol) {
+        showAlert('请先填写投资标的', 'warning');
+        return;
+    }
+    showAlert('正在根据最近价格波动推算网格参数...', 'info');
+    try {
+        const { ok, data } = await apiRequest('/api/data/grid/recommend', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                symbol,
+                capital,
+                data_source: getBacktestDataSource(),
+                interval: $('backtestInterval')?.value || '1d',
+                start_date: $('backtestStartDate')?.value || '',
+                end_date: $('backtestEndDate')?.value || ''
+            })
+        });
+        if (!ok) {
+            showAlert(data.error || '推算失败', 'danger');
+            return;
+        }
+        const p = data.params;
+        $('gridSizeInput').value = p.grid_size;
+        $('lotSizeInput').value = p.lot_size;
+        $('nGridsInput').value = p.n_grids;
+        showAlert(`推荐：g=${p.grid_size}，lot=${p.lot_size}，n=${p.n_grids}，` +
+                  `资金耗尽线 ${p.lower_limit}（近期波动 ${(p.range_pct * 100).toFixed(1)}%）`, 'success');
+    } catch (e) {
+        showAlert('推算失败：' + e.message, 'danger');
+    }
+}
+
+// 收益率最高推荐：扫 p0(末价±10%) 与 g(ATR倍数)，取最终资金(收益率)最高的组合
+async function optimalGridParams() {
+    const symbol1 = extractSymbolCode($('backtestSymbol')?.value || '');
+    const symbol2 = extractSymbolCode($('backtestSymbol2')?.value || '');
+    const capital = parseFloat($('backtestInitialCapital')?.value || 100000);
+
+    // 收集标的：至少 1 个，最多 2 个
+    const symbols = [];
+    if (symbol1 && !symbols.includes(symbol1)) symbols.push(symbol1);
+    if (symbol2 && symbol2 !== symbol1 && !symbols.includes(symbol2)) symbols.push(symbol2);
+    if (symbols.length === 0) {
+        showAlert('请先填写投资标的', 'warning');
+        return;
+    }
+
+    const multi = symbols.length > 1;
+    showAlert(`正在按收益率优先搜索最优网格参数（${multi ? '双标的，' : ''}扫描数百组合，稍候）...`, 'info');
+    try {
+        const body = {
+            symbols,
+            capital,
+            data_source: getBacktestDataSource(),
+            interval: $('backtestInterval')?.value || '1d',
+            start_date: $('backtestStartDate')?.value || '',
+            end_date: $('backtestEndDate')?.value || ''
+        };
+        const { ok, data } = await apiRequest('/api/data/grid/optimal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (!ok) {
+            showAlert(data.error || '推算失败', 'danger');
+            return;
+        }
+
+        // 双标的联合优化：一份共享资金池，展示联合最优配置
+        if (data.mode === 'joint' && data.combined) {
+            showJointOptimal(data.symbols || symbols, data.combined, capital);
+            return;
+        }
+
+        const results = data.results || (data.params ? [{ symbol: data.symbol, params: data.params }] : []);
+        // 把每个标的的推荐结果分别展示
+        const summaries = [];
+        for (const r of results) {
+            const p = r.params || {};
+            summaries.push(
+                `【${r.symbol}】p0=${p.p0}，g=${p.grid_size}，lot=${p.lot_size}，n=${p.n_grids}，` +
+                `预计收益率 ${p.return_pct}%（买${p.n_buys}/卖${p.n_sells}，扫描${p.swept_count}组合）`
+            );
+        }
+
+        // 默认把第一个标的的参数填入表单；多标的时弹窗让用户选择
+        if (results.length > 0) {
+            const first = results[0].params || {};
+            if (first.p0) $('gridP0Input').value = first.p0;
+            $('gridSizeInput').value = first.grid_size;
+            $('lotSizeInput').value = first.lot_size;
+            $('nGridsInput').value = first.n_grids;
+        }
+
+        if (multi && results.length > 1) {
+            showMultiOptimalPicker(results, summaries);
+        } else {
+            showAlert(summaries.join('\n'), 'success');
+        }
+    } catch (e) {
+        showAlert('推算失败：' + e.message, 'danger');
+    }
+}
+
+// 双标的联合最优推荐：弹窗展示共享资金池下总收益最高的联合配置，两标的参数分别填入表单
+function showJointOptimal(symbols, c, capital) {
+    const [symA, symB] = symbols;
+    const ret = (c.return_pct || 0) >= 0 ? '+' : '';
+    const modalDiv = document.createElement('div');
+    modalDiv.className = 'modal fade';
+    modalDiv.innerHTML = `
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">双标的联合最优配置（共享资金池）</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="border rounded p-2 mb-2">
+                        <div class="d-flex justify-content-between mb-1">
+                            <b>联合总收益</b>
+                            <span class="${(c.return_pct||0)>=0?'text-danger':'text-success'}">
+                                ${ret}${c.return_pct}%（最终资金 ${formatCurrency(c.final_equity)}，扫描${c.swept_count}组合）
+                            </span>
+                        </div>
+                        <div class="small text-muted">
+                            成交 买${c.n_buys}/卖${c.n_sells}；一份总资金同时监控两标的，到达各自网格即交易，资金跨标的共用
+                        </div>
+                    </div>
+                    <div class="border rounded p-2 mb-2" onclick="applyJointPick('A')">
+                        <div class="d-flex justify-content-between">
+                            <b>标的A ${symA || ''}</b>
+                            <span class="text-primary" style="font-size:11px;">载入 →</span>
+                        </div>
+                        <div class="small text-muted mt-1">
+                            p0=${c.p0_A}，g=${c.grid_size_A}，lot=${c.lot_size_A}，n=${c.n_grids}
+                        </div>
+                    </div>
+                    <div class="border rounded p-2 mb-0" onclick="applyJointPick('B')">
+                        <div class="d-flex justify-content-between">
+                            <b>标的B ${symB || ''}</b>
+                            <span class="text-primary" style="font-size:11px;">载入 →</span>
+                        </div>
+                        <div class="small text-muted mt-1">
+                            p0=${c.p0_B}，g=${c.grid_size_B}，lot=${c.lot_size_B}，n=${c.n_grids}
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+                </div>
+            </div>
+        </div>`;
+    document.body.appendChild(modalDiv);
+    const modal = new bootstrap.Modal(modalDiv);
+    modal.show();
+    modalDiv.addEventListener('hidden.bs.modal', () => document.body.removeChild(modalDiv));
+    window._jointCombined = c;
+}
+
+// 联合最优弹窗里选择载入标的 A 或 B 的参数到表单
+function applyJointPick(which) {
+    const c = window._jointCombined || {};
+    const p = which === 'A'
+        ? { p0: c.p0_A, grid_size: c.grid_size_A, lot_size: c.lot_size_A }
+        : { p0: c.p0_B, grid_size: c.grid_size_B, lot_size: c.lot_size_B };
+    if (p.p0) $('gridP0Input').value = p.p0;
+    $('gridSizeInput').value = p.grid_size;
+    $('lotSizeInput').value = p.lot_size;
+    $('nGridsInput').value = c.n_grids;
+    const sym = which === 'A' ? '标的A' : '标的B';
+    showAlert(`已载入 ${sym} 的联合最优参数，可直接点“运行回测”`, 'success');
+    const modalDiv = document.querySelector('.modal.fade.show');
+    if (modalDiv) {
+        const bsModal = bootstrap.Modal.getInstance(modalDiv);
+        if (bsModal) bsModal.hide();
+    }
+}
+
+// 双标的最优推荐：弹窗列出两个标的的推荐，选择要填入表单的标的
+function showMultiOptimalPicker(results, summaries) {
+    const modalDiv = document.createElement('div');
+    modalDiv.className = 'modal fade';
+    modalDiv.innerHTML = `
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">双标的最优推荐</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="small text-muted mb-3">请选择要载入回测表单的标的参数：</p>
+                    ${results.map((r, i) => {
+                        const p = r.params || {};
+                        const ret = (p.return_pct || 0) >= 0 ? '+' : '';
+                        return `<div class="border rounded p-2 mb-2 cursor-pointer" onclick="applyOptimalPick(${i})">
+                            <div class="d-flex justify-content-between">
+                                <b>${r.symbol}</b>
+                                <span class="${(p.return_pct||0)>=0?'text-danger':'text-success'}">${ret}${p.return_pct}%</span>
+                            </div>
+                            <div class="small text-muted mt-1">
+                                p0=${p.p0}，g=${p.grid_size}，lot=${p.lot_size}，n=${p.n_grids}，
+                                买${p.n_buys}/卖${p.n_sells}
+                            </div>
+                        </div>`;
+                    }).join('')}
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+                </div>
+            </div>
+        </div>`;
+    document.body.appendChild(modalDiv);
+    const modal = new bootstrap.Modal(modalDiv);
+    modal.show();
+    modalDiv.addEventListener('hidden.bs.modal', () => document.body.removeChild(modalDiv));
+
+    // 暂存结果，供点击选择时使用
+    window._optimalResults = results;
+}
+
+// 双标的弹窗里选择某个标的，把其参数填入表单
+function applyOptimalPick(idx) {
+    const results = window._optimalResults || [];
+    const p = (results[idx] && results[idx].params) || {};
+    if (p.p0) $('gridP0Input').value = p.p0;
+    $('gridSizeInput').value = p.grid_size;
+    $('lotSizeInput').value = p.lot_size;
+    $('nGridsInput').value = p.n_grids;
+    const sym = results[idx] && results[idx].symbol;
+    showAlert(`已载入 ${sym} 的最优参数，可直接点“运行回测”`, 'success');
+    const modalDiv = document.querySelector('.modal.fade.show');
+    if (modalDiv) {
+        const bsModal = bootstrap.Modal.getInstance(modalDiv);
+        if (bsModal) bsModal.hide();
+    }
+}
+
+// T+0 ETF 收益排行：遍历候选 ETF，按收益率优先算法排序，点击某行载入标的与推荐参数
+async function rankGridETFs() {
+    const modalEl = $('etfRankModal');
+    if (!modalEl) return;
+    const body = $('etfRankBody');
+    const hint = $('etfRankHint');
+    const footer = $('etfRankFooter');
+    body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">正在遍历候选 ETF 并计算最优收益，可能需要数十秒...</td></tr>';
+    hint.classList.remove('d-none');
+    footer.classList.add('d-none');
+    const modal = new bootstrap.Modal(modalEl);
+    modal.show();
+
+    const capital = parseFloat($('backtestInitialCapital')?.value || 100000);
+    try {
+        const { ok, data } = await apiRequest('/api/data/grid/rank', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                capital,
+                data_source: getBacktestDataSource(),
+                interval: $('backtestInterval')?.value || '1d',
+                start_date: $('backtestStartDate')?.value || '',
+                end_date: $('backtestEndDate')?.value || '',
+                top: 15
+            })
+        });
+        if (!ok) {
+            body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">${data.error || '排行失败'}</td></tr>`;
+            return;
+        }
+        const ranked = data.ranked || [];
+        if (ranked.length === 0) {
+            body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">无可行 ETF（候选标的均拉不到数据或无法推算）</td></tr>';
+            return;
+        }
+        hint.classList.add('d-none');
+        body.innerHTML = ranked.map((r, idx) => {
+            const ret = r.return_pct >= 0 ? '+' : '';
+            const retCls = r.return_pct >= 0 ? 'text-danger' : 'text-success';
+            return `<tr style="cursor:pointer" onclick="applyEtfRank('${r.symbol}',${r.p0},${r.grid_size},${r.lot_size},${r.n_grids})">
+                <td>${idx + 1}</td>
+                <td><b>${r.symbol}</b></td>
+                <td>${r.name || '-'}</td>
+                <td style="text-right ${retCls}">${ret}${r.return_pct}%</td>
+                <td style="text-right">${formatNum(r.p0)}</td>
+                <td style="text-right">${formatNum(r.grid_size)}</td>
+                <td style="text-right">${r.lot_size}</td>
+                <td style="text-right">${r.n_buys || 0}/${r.n_sells || 0}</td>
+                <td><span class="text-primary" style="font-size:11px;">载入 →</span></td>
+            </tr>`;
+        }).join('');
+        footer.classList.remove('d-none');
+        footer.textContent = `资金 ${formatCurrency(capital)}，有效 ETF ${data.total} 个，跳过 ${(data.skipped || []).length} 个。点击行可载入该标的及推荐参数。`;
+    } catch (e) {
+        body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">排行失败：${e.message}</td></tr>`;
+    }
+}
+
+// 点击排行行：把标的和推荐参数填入回测表单
+function applyEtfRank(symbol, p0, gridSize, lotSize, nGrids) {
+    if ($('backtestSymbol')) $('backtestSymbol').value = symbol;
+    if (p0 !== null && p0 !== undefined && p0 !== '') $('gridP0Input').value = p0;
+    if (gridSize !== null && gridSize !== undefined) $('gridSizeInput').value = gridSize;
+    if (lotSize !== null && lotSize !== undefined) $('lotSizeInput').value = lotSize;
+    if (nGrids !== null && nGrids !== undefined) $('nGridsInput').value = nGrids;
+    showAlert(`已载入 ${symbol} 的推荐参数，可直接点“运行回测”`, 'success');
+    const modalEl = $('etfRankModal');
+    if (modalEl) {
+        const bsModal = bootstrap.Modal.getInstance(modalEl);
+        if (bsModal) bsModal.hide();
+    }
+}
+
+async function syncMarketData(symbol, startDate, endDate, dataSource = 'yfinance', silent = false, interval = '1d') {
     // 传了数据源时走后端强制刷新，确保按当前选中源拉取最新数据。
     const shouldForceRefresh = !!dataSource;
 
     // 首先检查本地文件是否存在，以及日期范围是否已包含所需数据
     if (!shouldForceRefresh) {
-        const { ok, data } = await apiRequest(`/api/data/symbols/${symbol}/files`, {
+        const { ok, data } = await apiRequest(`/api/data/symbols/${symbol}/files?interval=${encodeURIComponent(interval)}`, {
             method: 'GET'
         });
         
@@ -685,7 +1127,8 @@ async function syncMarketData(symbol, startDate, endDate, dataSource = 'yfinance
             start_date: startDate,
             end_date: endDate,
             data_source: dataSource,
-            force_refresh: shouldForceRefresh
+            force_refresh: shouldForceRefresh,
+            interval: interval
         })
     });
     
@@ -715,9 +1158,9 @@ async function runBacktest() {
         return;
     }
     
-    const filename = await syncMarketData(params.symbol, params.startDate, params.endDate, params.dataSource);
+    const filename = await syncMarketData(params.symbol, params.startDate, params.endDate, params.dataSource, false, params.interval);
     if (!filename) return;
-    
+
     const result = await apiRequest('/api/backtests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -726,11 +1169,13 @@ async function runBacktest() {
             symbol: params.symbol,
             data_file: filename,
             data_source: params.dataSource,
+            interval: params.interval,
             start_date: params.startDate,
             end_date: params.endDate,
             initial_capital: params.initialCapital,
             commission: params.commission,
-            slippage: params.slippage
+            slippage: params.slippage,
+            ...getGridParams()
         })
     });
     
@@ -753,9 +1198,29 @@ async function runBacktest() {
             start_date: params.startDate,
             end_date: params.endDate,
             symbol: params.symbol,
-            data_source: params.dataSource
+            data_source: params.dataSource,
+            interval: params.interval,
+            is_grid: result.data.is_grid,
+            grid_metrics: result.data.grid_metrics,
+            grid_params: result.data.grid_params
         };
         showBacktestResult(resultsWithParams);
+        // 保存本次回测结果，返回时可完整还原指标卡片与图表
+        try { localStorage.setItem('lastBacktestResult', JSON.stringify(resultsWithParams)); } catch (e) {}
+        if (result.data.is_grid) {
+            const gm = result.data.grid_metrics || {};
+            const gp = result.data.grid_params || {};
+            showAlert(
+                `网格回测：起始 ${formatCurrency(gm.initial_capital)} → 结束 ${formatCurrency(gm.final_equity)}，` +
+                `成交 ${gm.n_trades} 笔（买${gm.n_buys}/卖${gm.n_sells}），资金耗尽失败 ${gm.n_lost_fills} 次；` +
+                `g=${gp.grid_size}，lot=${gp.lot_size}，n=${gp.n_grids}，资金耗尽线 ${gp.lower_limit}`,
+                'info'
+            );
+            // 保存 result_id 并显示“查看分时明细”入口
+            currentGridResultId = result.data.result_id;
+            const link = $('gridResultLink');
+            if (link) link.classList.remove('d-none');
+        }
         loadBacktestHistory();
     } catch (error) {
         console.error('Error displaying results:', error);
@@ -763,9 +1228,97 @@ async function runBacktest() {
     }
 }
 
+// 跳转到网格分时明细页
+function openGridResult() {
+    if (!currentGridResultId) {
+        showAlert('暂无网格回测结果，请先运行网格回测', 'warning');
+        return;
+    }
+    // 保存当前回测参数，返回时可完整还原
+    saveBacktestState();
+    window.location.href = `/grid/results/${encodeURIComponent(currentGridResultId)}`;
+}
+
+// 保存回测页当前状态到 localStorage
+function saveBacktestState() {
+    try {
+        const state = {
+            strategyId: $('backtestStrategySelect')?.value || '',
+            symbol: $('backtestSymbol')?.value || '',
+            dataSource: $('backtestDataSource')?.value || '',
+            interval: $('backtestInterval')?.value || '1d',
+            startDate: $('backtestStartDate')?.value || '',
+            endDate: $('backtestEndDate')?.value || '',
+            initialCapital: $('backtestInitialCapital')?.value || '',
+            commission: $('backtestCommission')?.value || '',
+            grid_p0: $('gridP0Input')?.value || '',
+            grid_size: $('gridSizeInput')?.value || '',
+            lot_size: $('lotSizeInput')?.value || '',
+            n_grids: $('nGridsInput')?.value || '',
+            grid_depth_pct: $('gridDepthInput')?.value || '',
+            gridResultId: currentGridResultId
+        };
+        localStorage.setItem('backtestState', JSON.stringify(state));
+    } catch (e) { console.error('保存回测状态失败', e); }
+}
+
+// 从 localStorage 恢复回测页状态（在策略列表加载后调用）
+function restoreBacktestState() {
+    try {
+        const raw = localStorage.getItem('backtestState');
+        if (!raw) return;
+        const s = JSON.parse(raw);
+        if (!s || !s.strategyId) return;
+
+        // 恢复策略选择并触发加载（含网格面板显隐）
+        const sel = $('backtestStrategySelect');
+        if (sel && [...sel.options].some(o => o.value === s.strategyId)) {
+            sel.value = s.strategyId;
+            handleStrategySelectChange();
+        }
+        // 恢复表单字段
+        const set = (id, v) => { const el = $(id); if (el && v) el.value = v; };
+        set('backtestSymbol', s.symbol);
+        set('backtestDataSource', s.dataSource);
+        set('backtestInterval', s.interval);
+        set('backtestStartDate', s.startDate);
+        set('backtestEndDate', s.endDate);
+        set('backtestInitialCapital', s.initialCapital);
+        set('backtestCommission', s.commission);
+        set('gridP0Input', s.grid_p0);
+        set('gridSizeInput', s.grid_size);
+        set('lotSizeInput', s.lot_size);
+        set('nGridsInput', s.n_grids);
+        set('gridDepthInput', s.grid_depth_pct);
+        // 恢复“查看分时明细”入口
+        if (s.gridResultId) {
+            currentGridResultId = s.gridResultId;
+            const link = $('gridResultLink');
+            if (link) link.classList.remove('d-none');
+        }
+        // 重放上次的回测结果：还原右边指标卡片与图表
+        replayLastResult();
+    } catch (e) { console.error('恢复回测状态失败', e); }
+}
+
+// 从 localStorage 重放上次回测结果（指标卡片 + 图表）
+function replayLastResult() {
+    try {
+        const raw = localStorage.getItem('lastBacktestResult');
+        if (!raw) return;
+        const r = JSON.parse(raw);
+        if (!r || !r.metrics) return;
+        // 图表绘制依赖 benchmark 数据，异步重绘
+        setTimeout(() => showBacktestResult(r), 200);
+    } catch (e) { console.error('重放回测结果失败', e); }
+}
+
 function showBacktestResult(results) {
     const m = results.metrics || {};
-    const initialCapital = m.start_capital || results.initial_capital || 
+    // 起始资金优先用用户传入的 initial_capital。
+    // 注意：网格策略的 metrics.start_capital 是权益曲线首根 bar 的净值（已扣首笔买入成本），
+    // 并非真实初始资金，用它会让总盈亏虚高，故仅作兜底。
+    const initialCapital = results.initial_capital || m.start_capital ||
         parseFloat($('backtestInitialCapital')?.value || 100000);
     const endingCapital = m.end_capital || initialCapital;
     const growth = endingCapital - initialCapital;
@@ -823,17 +1376,22 @@ function formatCurrency(value) {
     return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+function formatNum(value, digits = 4) {
+    if (value === null || value === undefined || isNaN(value)) return '-';
+    return Number(value).toFixed(digits);
+}
+
 let charts = { priceTrend: null, equity: null, drawdown: null, dailyReturn: null, pnlDist: null };
 
-async function getBenchmarkNormalizedData(symbol, rawDates, dataSource = 'yfinance') {
+async function getBenchmarkNormalizedData(symbol, rawDates, dataSource = 'yfinance', interval = '1d') {
     if (!rawDates || rawDates.length === 0) return null;
-    
+
     const startDate = rawDates[0];
     const endDate = rawDates[rawDates.length - 1];
-    
+
     try {
         // 1. 直接复用同步逻辑 (开启静默模式)，确保本地有基准数据
-        const filename = await syncMarketData(symbol, startDate, endDate, dataSource, true);
+        const filename = await syncMarketData(symbol, startDate, endDate, dataSource, true, interval);
         if (!filename) return null;
         
         // 2. 获取完整数据内容
@@ -926,12 +1484,12 @@ async function drawBacktestCharts(results) {
     const dailyReturnDates = generateMonthLabels(dailyReturnRawDates);
     
     // 获取 000001.SS 作为 Benchmark
-    const benchmarkData = await getBenchmarkNormalizedData('000001.SS', rawDates, dataSource);
-    
+    const benchmarkData = await getBenchmarkNormalizedData('000001.SS', rawDates, dataSource, results.interval || '1d');
+
     // 获取投资标的本身的归一化价格 (Underlying Asset)
     let underlyingData = null;
     if (results.symbol && results.symbol.toUpperCase() !== '000001.SS') {
-        underlyingData = await getBenchmarkNormalizedData(results.symbol, rawDates, dataSource);
+        underlyingData = await getBenchmarkNormalizedData(results.symbol, rawDates, dataSource, results.interval || '1d');
     }
     
     drawPriceTrendChart(dates, rawDates, benchmarkData, underlyingData, results.symbol);
