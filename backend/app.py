@@ -133,6 +133,11 @@ def create_app() -> Flask:
         """网格回测分时明细页。"""
         return render_template('grid_result.html', result_id=result_id)
 
+    @app.route('/etf-rank-report')
+    def etf_rank_report():
+        """T+0 ETF 排行报告页（到价/成交驱动 × 3/5/10 交易日，结果落盘可复查）。"""
+        return render_template('etf_rank_report.html')
+
     # SSE 日志流
     @app.route('/api/logs/stream')
     def stream_logs():

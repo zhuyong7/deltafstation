@@ -1,6 +1,25 @@
 // DeltaFStation 策略分析页面JavaScript
 // DOM 辅助函数 $ 已在 common.js 中定义
 let currentStrategy = null;
+// 网格交易模式：trigger 到价触发 / trade 成交驱动（默认到价触发）
+let _gridMode = 'trigger';
+function getGridMode() {
+    // 优先跟随策略：选成交驱动策略用 trade，选到价触发策略用 trigger
+    if (currentStrategy) {
+        return currentStrategy.id === 'GridTradeDrivenStrategy' ? 'trade' : 'trigger';
+    }
+    const el = $('gridModeSelect');
+    if (el && el.value) return el.value;
+    return _gridMode;
+}
+
+// 根据当前策略联动"网格类型"下拉框，保证策略与模式一致
+function syncGridModeSelect() {
+    const sel = $('gridModeSelect');
+    if (!sel) return;
+    sel.value = getGridMode();
+}
+
 // 最近一次网格回测的 result_id（用于跳转分时明细页）
 let currentGridResultId = null;
 // 标的目录与自动补全状态
@@ -196,6 +215,9 @@ document.addEventListener('DOMContentLoaded', async function() {
     bindSymbolAutocomplete();
     bindSymbol2Autocomplete();
     bindBacktestDataSourceSwitch();
+    // 网格类型下拉框：手动切换模式时联动对应网格策略
+    const gridModeSel = $('gridModeSelect');
+    if (gridModeSel) gridModeSel.addEventListener('change', handleGridModeChange);
     await loadSymbolCatalog();
 
     // 回测历史和数据文件改为分步、延迟加载，减轻首屏卡顿
@@ -550,32 +572,84 @@ function clearConsole() {
 async function loadStrategies() {
     const { ok, data } = await apiRequest('/api/strategies');
     const select = $('backtestStrategySelect');
+    const gridSelect = $('gridStrategySelect');
     if (!select) return;
 
     if (!ok || !data.strategies || data.strategies.length === 0) {
         select.innerHTML = '<option value="">暂无策略，请先创建策略</option>';
+        if (gridSelect) gridSelect.innerHTML = '<option value="">暂无网格策略</option>';
         return;
     }
 
+    // 网格类策略（T+0 ETF）单独放 gridStrategySelect，其余放主下拉框
+    const gridIds = ['GridStrategy', 'GridTradeDrivenStrategy'];
+    const gridStrats = data.strategies.filter(s => gridIds.includes(s.id));
+    const otherStrats = data.strategies.filter(s => !gridIds.includes(s.id));
+
     select.innerHTML = '<option value="">请选择策略 (data/strategies)</option>' +
-        data.strategies.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
-    
-    if (data.strategies.length > 0) {
-        select.value = data.strategies[0].id;
-        await selectStrategy(data.strategies[0].id);
-        updateStrategyActionButtons(data.strategies[0].id);
+        otherStrats.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
+    if (gridSelect) {
+        gridSelect.innerHTML = '<option value="">请选择网格策略（T+0 ETF）</option>' +
+            gridStrats.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
+    }
+
+    // 默认选中：优先网格策略（用户主用），否则主下拉框第一个
+    const firstGrid = gridStrats[0];
+    const firstOther = otherStrats[0];
+    if (firstGrid) {
+        if (gridSelect) gridSelect.value = firstGrid.id;
+        await selectStrategy(firstGrid.id);
+        updateStrategyActionButtons(firstGrid.id);
+    } else if (firstOther) {
+        select.value = firstOther.id;
+        await selectStrategy(firstOther.id);
+        updateStrategyActionButtons(firstOther.id);
     }
 }
 
+// 网格策略下拉框 change：与主策略下拉框互斥，选中后清空主下拉框
+function handleGridStrategySelectChange() {
+    const sel = $('gridStrategySelect');
+    const main = $('backtestStrategySelect');
+    if (!sel || !sel.value) {
+        currentStrategy = null;
+        updateStrategyActionButtons(null);
+        syncGridModeSelect();
+        return;
+    }
+    if (main) main.value = '';   // 互斥：选中网格策略时清空主下拉框
+    selectStrategy(sel.value);
+    updateStrategyActionButtons(sel.value);
+}
+
+// 主策略下拉框 change：与网格下拉框互斥，选中后清空网格下拉框
 function handleStrategySelectChange() {
     const select = $('backtestStrategySelect');
+    const gridSel = $('gridStrategySelect');
     if (!select || !select.value) {
         currentStrategy = null;
         updateStrategyActionButtons(null);
+        syncGridModeSelect();
         return;
     }
+    if (gridSel) gridSel.value = '';   // 互斥：选中主策略时清空网格下拉框
     selectStrategy(select.value);
     updateStrategyActionButtons(select.value);
+}
+
+// "网格类型"下拉框 change：手动切换模式时，若当前策略与新模式不符则自动切换策略
+function handleGridModeChange() {
+    const sel = $('gridModeSelect');
+    if (!sel) return;
+    const mode = sel.value;
+    const target = mode === 'trade' ? 'GridTradeDrivenStrategy' : 'GridStrategy';
+    const stratSel = $('backtestStrategySelect');
+    if (stratSel && currentStrategy && currentStrategy.id !== target) {
+        // 当前是网格策略但模式与策略不匹配，自动切到匹配的策略
+        stratSel.value = target;
+        selectStrategy(target);
+        updateStrategyActionButtons(target);
+    }
 }
 
 async function selectStrategy(strategyId) {
@@ -585,10 +659,14 @@ async function selectStrategy(strategyId) {
         currentStrategy = data.strategy;
         const card = $('backtestConfigCard');
         if (card) card.style.display = 'block';
-        // 选到网格策略时显示网格参数面板与标的2输入框
-        const isGrid = currentStrategy && currentStrategy.id === 'GridStrategy';
+        // 选到网格策略（到价触发 GridStrategy / 成交驱动 GridTradeDrivenStrategy）时
+        // 显示网格参数面板与标的2输入框
+        const gid = currentStrategy && currentStrategy.id;
+        const isGrid = gid === 'GridStrategy' || gid === 'GridTradeDrivenStrategy';
         $('gridParamsPanel')?.classList.toggle('d-none', !isGrid);
         $('symbol2Row')?.classList.toggle('d-none', !isGrid);
+        // 策略与网格模式联动：成交驱动策略 → trade，到价触发策略 → trigger
+        syncGridModeSelect();
     } else {
         showAlert(data.error || '加载策略失败', 'danger');
     }
@@ -831,7 +909,8 @@ async function optimalGridParams() {
             data_source: getBacktestDataSource(),
             interval: $('backtestInterval')?.value || '1d',
             start_date: $('backtestStartDate')?.value || '',
-            end_date: $('backtestEndDate')?.value || ''
+            end_date: $('backtestEndDate')?.value || '',
+            mode: getGridMode()
         };
         const { ok, data } = await apiRequest('/api/data/grid/optimal', {
             method: 'POST',
@@ -1013,44 +1092,97 @@ function applyOptimalPick(idx) {
     }
 }
 
+// 根据跳过原因分布生成明确的提示信息
+function _buildSkipHint(reasons, total) {
+    if (!total) return '无可行 ETF';
+    const parts = [];
+    if (reasons['no_data']) parts.push(`${reasons['no_data']} 个拉不到数据`);
+    if (reasons['constraint']) parts.push(`${reasons['constraint']} 个无有效参数组合（区间过短/无成交）`);
+    if (reasons['fetch']) parts.push(`${reasons['fetch']} 个拉数/计算失败`);
+    const detail = parts.length ? parts.join('，') : `${total} 个均不可用`;
+    return `无可行 ETF（${detail}）。建议：换更长日期区间、检查数据源，或换用其他标的/网格类型。`;
+}
+
 // T+0 ETF 收益排行：遍历候选 ETF，按收益率优先算法排序，点击某行载入标的与推荐参数
+let _etfRankRunning = false;
+// 一键生成排行报告：后台跑 6 组（到价/成交驱动 × 3/5/10 交易日），轮询进度，完成后跳报告页
+let _reportGenerating = false;
+async function generateRankReport() {
+    if (_reportGenerating) {
+        showAlert('排行报告正在生成中，请等待完成', 'warning');
+        return;
+    }
+    _reportGenerating = true;
+    const params = {
+        capital: parseFloat($('backtestInitialCapital')?.value || 100000),
+        data_source: getBacktestDataSource(),
+        interval: $('backtestInterval')?.value || '5m',
+        end_date: $('backtestEndDate')?.value || '',
+    };
+    showAlert('正在启动排行报告生成（6 组 × 42 个 ETF，约数分钟），完成后会自动打开报告页...', 'info');
+    try {
+        const { ok, data } = await apiRequest('/api/data/etf-rank-report/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(params),
+        });
+        if (!ok) {
+            if (data.running) showAlert('已有报告任务在运行中，请稍后刷新报告页查看', 'warning');
+            else showAlert('启动失败：' + (data.error || '未知错误'), 'danger');
+            _reportGenerating = false;
+            return;
+        }
+        // 轮询任务状态，完成（running=false）后跳报告页
+        const t0 = Date.now();
+        const poll = async () => {
+            const { ok: sok, data: sdata } = await apiRequest('/api/data/etf-rank-report/status');
+            if (!sok) { _reportGenerating = false; return; }
+            const elapsed = ((Date.now() - t0) / 1000).toFixed(0);
+            if (sdata.running) {
+                showAlert(`排行报告生成中：${sdata.done}/${sdata.total} 组，已耗时 ${elapsed}s`, 'info');
+                setTimeout(poll, 5000);
+            } else {
+                _reportGenerating = false;
+                showAlert(`排行报告生成完成（${sdata.done}/${sdata.total} 组），正在打开报告页...`, 'success');
+                setTimeout(() => { window.location.href = '/etf-rank-report'; }, 800);
+            }
+        };
+        setTimeout(poll, 2000);
+    } catch (e) {
+        _reportGenerating = false;
+        showAlert('启动失败：' + e.message, 'danger');
+    }
+}
+
 async function rankGridETFs() {
+    // 防止重复触发：流式计算进行中再次点击会重置 ranked 导致榜单忽增忽减
+    if (_etfRankRunning) {
+        showAlert('收益排行正在计算中，请等待当前计算完成', 'warning');
+        return;
+    }
+    _etfRankRunning = true;
     const modalEl = $('etfRankModal');
-    if (!modalEl) return;
+    if (!modalEl) { _etfRankRunning = false; return; }
     const body = $('etfRankBody');
     const hint = $('etfRankHint');
     const footer = $('etfRankFooter');
-    body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">正在遍历候选 ETF 并计算最优收益，可能需要数十秒...</td></tr>';
+    body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">正在遍历候选 ETF 并计算最优收益，结果将实时增量显示...</td></tr>';
     hint.classList.remove('d-none');
     footer.classList.add('d-none');
     const modal = new bootstrap.Modal(modalEl);
     modal.show();
 
     const capital = parseFloat($('backtestInitialCapital')?.value || 100000);
-    try {
-        const { ok, data } = await apiRequest('/api/data/grid/rank', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                capital,
-                data_source: getBacktestDataSource(),
-                interval: $('backtestInterval')?.value || '1d',
-                start_date: $('backtestStartDate')?.value || '',
-                end_date: $('backtestEndDate')?.value || '',
-                top: 15
-            })
-        });
-        if (!ok) {
-            body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">${data.error || '排行失败'}</td></tr>`;
-            return;
-        }
-        const ranked = data.ranked || [];
-        if (ranked.length === 0) {
-            body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">无可行 ETF（候选标的均拉不到数据或无法推算）</td></tr>';
-            return;
-        }
+    const ranked = [];
+    let skippedCount = 0;
+    const skipReasons = {};   // reason -> 数量，用于结束时区分"没数据"还是"约束不满足"
+
+    // 渲染当前榜单（按收益率降序增量渲染）
+    const renderRank = () => {
+        if (ranked.length === 0) return;
         hint.classList.add('d-none');
-        body.innerHTML = ranked.map((r, idx) => {
+        const sorted = [...ranked].sort((a, b) => (b.return_pct || -1e9) - (a.return_pct || -1e9));
+        body.innerHTML = sorted.map((r, idx) => {
             const ret = r.return_pct >= 0 ? '+' : '';
             const retCls = r.return_pct >= 0 ? 'text-danger' : 'text-success';
             return `<tr style="cursor:pointer" onclick="applyEtfRank('${r.symbol}',${r.p0},${r.grid_size},${r.lot_size},${r.n_grids})">
@@ -1065,10 +1197,73 @@ async function rankGridETFs() {
                 <td><span class="text-primary" style="font-size:11px;">载入 →</span></td>
             </tr>`;
         }).join('');
-        footer.classList.remove('d-none');
-        footer.textContent = `资金 ${formatCurrency(capital)}，有效 ETF ${data.total} 个，跳过 ${(data.skipped || []).length} 个。点击行可载入该标的及推荐参数。`;
+    };
+
+    try {
+        const resp = await fetch('/api/data/grid/rank/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                capital,
+                data_source: getBacktestDataSource(),
+                interval: $('backtestInterval')?.value || '1d',
+                start_date: $('backtestStartDate')?.value || '',
+                end_date: $('backtestEndDate')?.value || '',
+                top: 15,
+                mode: getGridMode()
+            })
+        });
+        if (!resp.ok || !resp.body) {
+            body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">排行流式接口异常（${resp.status}）</td></tr>`;
+            return;
+        }
+
+        // 逐行读取 SSE 流，增量解析并渲染
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buf = '';
+        while (true) {
+            const { value, done: streamDone } = await reader.read();
+            if (streamDone) break;
+            buf += decoder.decode(value, { stream: true });
+            // SSE 事件以空行分隔，逐段解析 data: 行
+            const parts = buf.split('\n\n');
+            buf = parts.pop();
+            for (const part of parts) {
+                const line = part.split('\n').find(l => l.startsWith('data:'));
+                if (!line) continue;
+                let evt;
+                try { evt = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+                if (evt.type === 'item' && evt.status === 'ranked') {
+                    ranked.push(evt.data);
+                    renderRank();
+                    hint.textContent = `已算出 ${ranked.length} 个，已跳过 ${skippedCount} 个，其余仍在并行计算...`;
+                } else if (evt.type === 'item' && evt.status === 'skipped') {
+                    skippedCount++;
+                    const r = evt.reason || 'fetch';
+                    skipReasons[r] = (skipReasons[r] || 0) + 1;
+                } else if (evt.type === 'done') {
+                    hint.classList.add('d-none');
+                    renderRank();
+                    if (ranked.length === 0) {
+                        body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">' + _buildSkipHint(skipReasons, skippedCount) + '</td></tr>';
+                    }
+                    footer.classList.remove('d-none');
+                    footer.textContent = `资金 ${formatCurrency(capital)}，有效 ETF ${evt.total || ranked.length} 个，跳过 ${(evt.skipped || []).length} 个。点击行可载入该标的及推荐参数。`;
+                } else if (evt.type === 'error') {
+                    body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">排行失败：${evt.message || '未知错误'}</td></tr>`;
+                }
+            }
+        }
+        // 流结束：若始终没有结果，提示空状态
+        if (ranked.length === 0 && footer.classList.contains('d-none')) {
+            body.innerHTML = '<tr><td colspan="9" class="text-center text-muted">计算结束，但无可行 ETF 结果</td></tr>';
+        }
     } catch (e) {
         body.innerHTML = `<tr><td colspan="9" class="text-center text-danger">排行失败：${e.message}</td></tr>`;
+    } finally {
+        // 无论成功、失败或流中断，都释放运行锁，允许下次重新发起排行
+        _etfRankRunning = false;
     }
 }
 
@@ -1175,6 +1370,7 @@ async function runBacktest() {
             initial_capital: params.initialCapital,
             commission: params.commission,
             slippage: params.slippage,
+            mode: getGridMode(),
             ...getGridParams()
         })
     });
@@ -1242,8 +1438,10 @@ function openGridResult() {
 // 保存回测页当前状态到 localStorage
 function saveBacktestState() {
     try {
+        // 取当前选中的 strategyId：主下拉框或网格下拉框（互斥，只会有一个有值）
+        const activeStrategyId = $('backtestStrategySelect')?.value || $('gridStrategySelect')?.value || '';
         const state = {
-            strategyId: $('backtestStrategySelect')?.value || '',
+            strategyId: activeStrategyId,
             symbol: $('backtestSymbol')?.value || '',
             dataSource: $('backtestDataSource')?.value || '',
             interval: $('backtestInterval')?.value || '1d',
@@ -1256,7 +1454,8 @@ function saveBacktestState() {
             lot_size: $('lotSizeInput')?.value || '',
             n_grids: $('nGridsInput')?.value || '',
             grid_depth_pct: $('gridDepthInput')?.value || '',
-            gridResultId: currentGridResultId
+            gridResultId: currentGridResultId,
+            gridMode: getGridMode()
         };
         localStorage.setItem('backtestState', JSON.stringify(state));
     } catch (e) { console.error('保存回测状态失败', e); }
@@ -1270,12 +1469,18 @@ function restoreBacktestState() {
         const s = JSON.parse(raw);
         if (!s || !s.strategyId) return;
 
-        // 恢复策略选择并触发加载（含网格面板显隐）
-        const sel = $('backtestStrategySelect');
-        if (sel && [...sel.options].some(o => o.value === s.strategyId)) {
-            sel.value = s.strategyId;
-            handleStrategySelectChange();
+        // 恢复策略选择并触发加载（含网格面板显隐）；网格策略在 gridStrategySelect，其余在主下拉框
+        const gridSel = $('gridStrategySelect');
+        const mainSel = $('backtestStrategySelect');
+        const targetSel = (gridSel && [...gridSel.options].some(o => o.value === s.strategyId))
+            ? gridSel : mainSel;
+        if (targetSel && [...targetSel.options].some(o => o.value === s.strategyId)) {
+            targetSel.value = s.strategyId;
+            if (targetSel === gridSel) handleGridStrategySelectChange();
+            else handleStrategySelectChange();
         }
+        // 恢复后同步"网格类型"下拉框，保证与当前策略一致
+        syncGridModeSelect();
         // 恢复表单字段
         const set = (id, v) => { const el = $(id); if (el && v) el.value = v; };
         set('backtestSymbol', s.symbol);

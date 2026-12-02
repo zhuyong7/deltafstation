@@ -81,7 +81,8 @@ def run_backtest():
             end_date=payload.get("end_date"),
             symbol=payload.get("symbol"),
             strategy_params=strategy_params,
-            interval=payload.get("interval", "1d")
+            interval=payload.get("interval", "1d"),
+            mode=payload.get("mode") or "trigger"
         )
 
         # 获取回测结果

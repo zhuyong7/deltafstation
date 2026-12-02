@@ -363,6 +363,7 @@ class BacktestEngine:
         symbol: Optional[str] = None,
         strategy_params: Optional[Dict[str, Any]] = None,
         interval: str = "1d",
+        mode: str = "trigger",
     ) -> str:
         """
         从文件运行回测（高级接口）
@@ -387,6 +388,9 @@ class BacktestEngine:
         # 加载策略类并实例化
         self.logger.info(f"运行回测的strategy_id: {strategy_id}")
         strategy_class = load_strategy_class(strategy_id)
+        # 网格策略按 mode 选择实现类：到价触发 GridStrategy / 成交驱动 GridTradeDrivenStrategy
+        if strategy_id == "GridStrategy" and mode == "trade":
+            strategy_class = load_strategy_class("GridTradeDrivenStrategy")
         strategy_obj = strategy_class()
 
         # 网格策略：实例化后注入前端传入的网格参数
