@@ -879,11 +879,23 @@ class GridTradeDrivenStrategy(BaseStrategy):
         self.grid_fee_rate = kwargs.get("grid_fee_rate", 0.0004)
         self.grid_slippage_pct = kwargs.get("grid_slippage_pct", 0.0003)
         self.grid_capital = kwargs.get("grid_capital")
+        # ---- 风控开关（默认关闭，开启后回测/实盘行为受约束）----
+        # 资金止损：总资金（含持仓市值）相对初始资金亏损达该比例即停止开新买单
+        self.grid_stop_loss_pct = float(kwargs.get("grid_stop_loss_pct", 0.0) or 0.0)
+        # 单边保护：连续 N 格同向成交（只买没卖 / 只卖没买）后暂停开新反向单
+        self.grid_side_bars = int(kwargs.get("grid_side_bars", 0) or 0)
+        # 网格边界：相对锚点初值的最大上下波动幅度（0=不限），超出则停止开反向单
+        self.grid_range_pct = float(kwargs.get("grid_range_pct", 0.0) or 0.0)
+        # 状态持久化：落盘文件路径（None 表示不持久化，实盘恢复用）
+        self.grid_state_file = kwargs.get("grid_state_file")
         self.grid_equity_df: Optional[pd.DataFrame] = None
         self.grid_trades_df: Optional[pd.DataFrame] = None
         self.grid_orders_df: Optional[pd.DataFrame] = None
         self.grid_failed_df: Optional[pd.DataFrame] = None
-        self.grid_params: dict = {}
+        self.grid_metrics: dict = {}
+        # 实盘事件驱动接口（miniQMT 成交回报驱动下一轮网格）
+        self._live_state: dict = {}
+        self._live_callbacks: dict = {}
 
     def generate_signals(self, data: pd.DataFrame) -> pd.Series:
         return pd.Series(0, index=data.index, dtype=int)
@@ -939,6 +951,13 @@ class GridTradeDrivenStrategy(BaseStrategy):
         peak = cash
         max_dd = 0.0
         seq = 0
+        # ---- 风控状态 ----
+        base_anchor = float(p0)             # 锚点初值（网格边界基准）
+        consec_buy = 0                        # 连续买入成交计数（无卖出）
+        consec_sell = 0                       # 连续卖出成交计数（无买入）
+        stop_loss = False                     # 资金止损触发后不再开新买单
+        side_pause_buy = False                 # 单边保护：暂停开新买单
+        side_pause_sell = False                 # 单边保护：暂停开新卖单
 
         for i in range(len(close)):
             lo, hi, price, op = low[i], high[i], close[i], open_arr[i]
@@ -947,8 +966,22 @@ class GridTradeDrivenStrategy(BaseStrategy):
             sell_px = _to_tick(anchor + g)
             filled_side = None
 
-            # 买入委托成交：最低价跌穿买格，且有资金（金额按滑点精度调整价计算）
-            if lo <= buy_px and cash >= _slip_adjust(buy_px, slip) * lot * (1 + fee_rate):
+            # 资金止损检查：总权益（现金+持仓市值）相对初始资金亏损达阈值 → 停止开新买单
+            if self.grid_stop_loss_pct > 0:
+                equity_now = cash + pos_qty * price
+                if (equity_now - initial_capital) / initial_capital <= -self.grid_stop_loss_pct:
+                    stop_loss = True
+
+            # 网格边界检查：买格跌出下边界 / 卖格涨出上边界 → 暂停该方向开单
+            if self.grid_range_pct > 0:
+                if buy_px < base_anchor * (1 - self.grid_range_pct):
+                    side_pause_buy = True
+                if sell_px > base_anchor * (1 + self.grid_range_pct):
+                    side_pause_sell = True
+
+            # 买入委托成交：最低价跌穿买格，且有资金、且未被止损/边界/单边保护拦截
+            can_buy = (not stop_loss) and (not side_pause_buy)
+            if can_buy and lo <= buy_px and cash >= _slip_adjust(buy_px, slip) * lot * (1 + fee_rate):
                 buy_px_adj = _slip_adjust(buy_px, slip)
                 cash -= buy_px_adj * lot * (1 + fee_rate)
                 pos_qty += lot
@@ -959,8 +992,13 @@ class GridTradeDrivenStrategy(BaseStrategy):
                                "order_buy": buy_px, "order_sell": sell_px})
                 filled_side = "buy"
                 anchor = buy_px  # 基准价更新为成交的买入委托价
-            # 卖出委托成交：最高价涨过卖格，且有持仓
-            elif hi >= sell_px and pos_qty >= lot:
+                consec_buy += 1
+                consec_sell = 0
+                # 单边保护：连续 N 格只买没卖 → 暂停开新买单
+                if self.grid_side_bars > 0 and consec_buy >= self.grid_side_bars:
+                    side_pause_buy = True
+            # 卖出委托成交：最高价涨过卖格，且有持仓、且未被边界/单边保护拦截
+            elif (not side_pause_sell) and hi >= sell_px and pos_qty >= lot:
                 sell_px_adj = _slip_adjust(sell_px, slip)
                 cash += sell_px_adj * lot * (1 - fee_rate)
                 pos_qty -= lot
@@ -971,10 +1009,17 @@ class GridTradeDrivenStrategy(BaseStrategy):
                                "order_buy": buy_px, "order_sell": sell_px})
                 filled_side = "sell"
                 anchor = sell_px  # 基准价更新为成交的卖出委托价
+                consec_sell += 1
+                consec_buy = 0
+                # 单边保护：连续 N 格只卖没买 → 暂停开新卖单
+                if self.grid_side_bars > 0 and consec_sell >= self.grid_side_bars:
+                    side_pause_sell = True
 
-            # 记录本轮委托（含成交结果，供委托明细展示）
+            # 记录本轮委托（含成交结果与风控状态，供明细展示）
             orders.append({"Date": dates[i], "buy_px": buy_px, "sell_px": sell_px,
-                           "anchor": anchor, "filled": filled_side})
+                           "anchor": anchor, "filled": filled_side,
+                           "stop_loss": stop_loss, "pause_buy": side_pause_buy,
+                           "pause_sell": side_pause_sell})
 
             equity = cash + pos_qty * price
             eq_rows.append({"Date": dates[i], "cash": round(cash, 2),
